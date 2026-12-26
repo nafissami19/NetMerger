@@ -60,8 +60,9 @@ export function createBrowserWebApi(): ElectronAPI {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url })
       })
-      if (!res.ok) throw new Error('Probe failed')
-      return await res.json()
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || 'Probe failed')
+      return data
     },
     selectDownloadDirectory: async () => 'Downloads',
     getDefaultDownloadDirectory: async () => 'Downloads',
@@ -72,6 +73,7 @@ export function createBrowserWebApi(): ElectronAPI {
         body: JSON.stringify({ url, destinationDir, customFilename })
       })
       const data = await res.json()
+      if (!res.ok) throw new Error(data.error || 'Could not start download')
       await pollBackend()
       return data.id
     },

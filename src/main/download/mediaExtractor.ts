@@ -1,94 +1,102 @@
 import { spawn, spawnSync, execFile } from 'node:child_process'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import fs from 'node:fs'
 import { app } from 'electron'
 import type { ProbeResult } from '../../shared/types'
+import { sanitizeFilename } from './filenames'
 
 // Path to bundled yt-dlp binary
 export function getYtDlpPath(): string {
-  const isPackaged = typeof app !== 'undefined' && app ? app.isPackaged : false
-  if (isPackaged) {
-    return path.join(process.resourcesPath, 'bin', 'yt-dlp.exe')
-  }
+  if (app.isPackaged) return path.join(process.resourcesPath, 'bin', 'yt-dlp.exe')
   const candidates = [
     path.resolve('bin', 'yt-dlp.exe'),
-    path.join(__dirname, '..', '..', 'bin', 'yt-dlp.exe'),
-    path.join(__dirname, '..', '..', '..', 'bin', 'yt-dlp.exe'),
-    path.resolve(process.cwd(), 'bin', 'yt-dlp.exe')
+    path.join(import.meta.dirname, '..', '..', 'bin', 'yt-dlp.exe')
   ]
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c
-  }
-  return path.resolve('bin', 'yt-dlp.exe')
+  return candidates.find((c) => fs.existsSync(c)) || candidates[0]
 }
 
 // Path to bundled ffmpeg binary
 export function getFfmpegPath(): string {
-  const isPackaged = typeof app !== 'undefined' && app ? app.isPackaged : false
-  if (isPackaged) {
-    const p = path.join(process.resourcesPath, 'bin', 'ffmpeg.exe')
-    if (fs.existsSync(p)) return p
-  }
+  if (app.isPackaged) return path.join(process.resourcesPath, 'bin', 'ffmpeg.exe')
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const ffmpeg = require('ffmpeg-static')
+    const ffmpeg = createRequire(import.meta.url)('ffmpeg-static')
     if (ffmpeg && fs.existsSync(ffmpeg)) return ffmpeg
   } catch {}
-  const candidates = [
-    path.resolve('node_modules', 'ffmpeg-static', 'ffmpeg.exe'),
-    path.join(__dirname, '..', '..', 'node_modules', 'ffmpeg-static', 'ffmpeg.exe'),
-    path.join(__dirname, '..', '..', 'bin', 'ffmpeg.exe')
-  ]
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c
-  }
   return ''
 }
 
+const MEDIA_HOSTS = [
+  'youtube.com',
+  'youtu.be',
+  'tiktok.com',
+  'instagram.com',
+  'twitter.com',
+  'x.com',
+  'reddit.com',
+  'facebook.com',
+  'fb.watch',
+  'soundcloud.com',
+  'vimeo.com',
+  'twitch.tv'
+]
+
 export function isMediaPlatformUrl(url: string): boolean {
-  const u = url.toLowerCase()
-  return /youtube\.com|youtu\.be|tiktok\.com|instagram\.com|twitter\.com|x\.com|reddit\.com|facebook\.com|fb\.watch|soundcloud\.com|vimeo\.com|twitch\.tv/.test(
-    u
-  )
+  let host: string
+  try {
+    host = new URL(url).hostname.toLowerCase()
+  } catch {
+    return false
+  }
+  return MEDIA_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))
 }
 
-function sanitizeFilename(name: string): string {
-  return name.replace(/[<>:"/\\|?*]/g, '_').slice(0, 150)
+// YouTube needs a JavaScript runtime. Electron can act as Node, so users don't have to install it.
+const COMMON_ARGS = [
+  '--no-update',
+  '--no-playlist',
+  '--encoding',
+  'utf-8',
+  '--js-runtimes',
+  `node:${process.execPath}`
+]
+const childEnv = () => ({ ...process.env, ELECTRON_RUN_AS_NODE: '1' })
+
+/** Picks the useful part of yt-dlp's stderr. */
+function describeError(stderr: string, fallback: string): string {
+  const line = stderr.split(/\r?\n/).find((l) => l.startsWith('ERROR:'))
+  return line ? line.replace(/^ERROR:\s*/, '') : stderr.trim() || fallback
 }
 
 export function extractMediaInfo(url: string): Promise<ProbeResult> {
   return new Promise((resolve, reject) => {
-    const ytDlp = getYtDlpPath()
-
     execFile(
-      ytDlp,
-      ['--dump-json', '--no-playlist', '--js-runtimes', 'node', url],
-      { maxBuffer: 10 * 1024 * 1024, timeout: 25000 },
+      getYtDlpPath(),
+      [...COMMON_ARGS, '--dump-json', '--', url],
+      { maxBuffer: 64 * 1024 * 1024, timeout: 45000, windowsHide: true, env: childEnv() },
       (err, stdout, stderr) => {
         if (err) {
-          return reject(new Error(stderr || err.message))
+          const reason = err.killed ? 'The site took too long to respond' : err.message
+          return reject(new Error(describeError(stderr, reason)))
         }
-
         try {
-          const data = JSON.parse(stdout)
-          const title = data.title || 'Video'
-          const ext = 'mp4' // Standardize output to MP4
-          const filename = `${sanitizeFilename(title)}.${ext}`
-          const totalBytes = data.filesize || data.filesize_approx || 0
-
+          // Posts with several videos print one JSON document per line
+          const data = JSON.parse(stdout.split(/\r?\n/, 1)[0])
+          // Separate video and audio streams are merged into MP4; single streams keep their format
+          const ext = data.requested_formats ? 'mp4' : data.ext || 'mp4'
           resolve({
             url,
-            filename,
-            totalBytes,
+            filename: sanitizeFilename(`${String(data.title || 'Video').replace(/[\\/]/g, '_').slice(0, 150)}.${ext}`),
+            totalBytes: data.filesize || data.filesize_approx || 0,
             supportsRange: true,
             etag: null,
             lastModified: null,
-            contentType: 'video/mp4',
+            contentType: data.vcodec === 'none' ? `audio/${ext}` : `video/${ext}`,
             isWebPage: false,
             isMediaPlatform: true,
             thumbnail: data.thumbnail || undefined
           })
-        } catch (parseErr) {
+        } catch {
           reject(new Error('Failed to parse media metadata'))
         }
       }
@@ -97,148 +105,110 @@ export function extractMediaInfo(url: string): Promise<ProbeResult> {
 }
 
 export interface MediaDownloadProgress {
-  percent: number
   downloadedBytes: number
   totalBytes: number
   speedBps: number
   etaSeconds: number | null
 }
 
+const PROGRESS_PREFIX = 'netmerger-progress:'
+const PATH_PREFIX = 'netmerger-path:'
+
+/** Downloads with yt-dlp and resolves to the path of the finished file. */
 export function downloadMedia(
   url: string,
   destinationPath: string,
   onProgress: (prog: MediaDownloadProgress) => void,
-  signal: AbortSignal
-): Promise<void> {
+  signal: AbortSignal,
+  sourceAddress?: string
+): Promise<string> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Error('Aborted'))
 
-    const ytDlp = getYtDlpPath()
     const ffmpeg = getFfmpegPath()
-
+    const withoutExt = destinationPath.replace(/\.[A-Za-z0-9]{2,5}$/, '')
     const args = [
-      '--js-runtimes',
-      'node',
-      '--no-playlist',
+      ...COMMON_ARGS,
+      ...(ffmpeg ? ['--ffmpeg-location', ffmpeg] : []),
+      ...(sourceAddress ? ['--source-address', sourceAddress] : []),
+      '--playlist-items',
+      '1',
       '--merge-output-format',
       'mp4',
       '--newline',
+      '--progress',
+      '--no-simulate',
       '--progress-template',
-      'netmerger:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
+      `download:${PROGRESS_PREFIX}%(progress.filename)j|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s`,
+      '--print',
+      `after_move:${PATH_PREFIX}%(filepath)s`,
+      // A literal % in the title must not be read as a template field
       '-o',
-      destinationPath,
+      `${withoutExt.replace(/%/g, '%%')}.%(ext)s`,
+      '--',
       url
     ]
 
-    if (ffmpeg) {
-      args.unshift('--ffmpeg-location', ffmpeg)
-    }
-
-    const proc = spawn(ytDlp, args)
-
+    const proc = spawn(getYtDlpPath(), args, { windowsHide: true, env: childEnv() })
     let errorOutput = ''
+    let finalPath = destinationPath
+    let buffered = ''
+    // Video and audio arrive as separate files; add them up so progress never jumps back
+    const files = new Map<string, { done: number; total: number }>()
 
     const onAbort = () => {
-      if (proc.pid) {
-        if (process.platform === 'win32') {
-          try {
-            spawnSync('taskkill', ['/pid', proc.pid.toString(), '/T', '/F'])
-          } catch {}
-        } else {
-          proc.kill('SIGKILL')
-        }
+      if (!proc.pid) return
+      if (process.platform === 'win32') {
+        spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true })
+      } else {
+        proc.kill('SIGKILL')
       }
-      reject(new Error('Aborted'))
     }
-
     signal.addEventListener('abort', onAbort)
 
-    let lastDownloadedBytes = 0
-    let lastTotalBytes = 0
-
-    proc.stdout.on('data', (chunk: Buffer) => {
-      const text = chunk.toString()
-      const lines = text.split(/\r?\n/)
-
-      for (const line of lines) {
-        if (line.startsWith('netmerger:')) {
-          const parts = line.slice(10).split('|')
-          if (parts.length >= 5) {
-            const rawPercent = parseFloat(parts[0].replace('%', '').trim()) || 0
-            let downloadedBytes = parseByteStr(parts[1].trim())
-            let totalBytes = parseByteStr(parts[2].trim())
-            const speedBps = parseByteStr(parts[3].trim())
-            const etaSeconds = parseEta(parts[4].trim())
-
-            if (totalBytes > 0) {
-              lastTotalBytes = totalBytes
-            } else if (lastTotalBytes > 0) {
-              totalBytes = lastTotalBytes
-            }
-
-            if (downloadedBytes > 0) {
-              lastDownloadedBytes = downloadedBytes
-            } else if (rawPercent >= 99 && totalBytes > 0) {
-              downloadedBytes = totalBytes
-              lastDownloadedBytes = downloadedBytes
-            } else if (lastDownloadedBytes > 0) {
-              downloadedBytes = lastDownloadedBytes
-            }
-
-            onProgress({
-              percent: rawPercent,
-              downloadedBytes,
-              totalBytes,
-              speedBps,
-              etaSeconds
-            })
-          }
+    const handleLine = (line: string) => {
+      if (line.startsWith(PATH_PREFIX)) {
+        finalPath = line.slice(PATH_PREFIX.length)
+      } else if (line.startsWith(PROGRESS_PREFIX)) {
+        const fields = line.slice(PROGRESS_PREFIX.length).split('|')
+        const [done, total, speed, eta] = fields.slice(-4).map((v) => Number(v) || 0)
+        files.set(fields.slice(0, -4).join('|'), { done, total })
+        let downloadedBytes = 0
+        let totalBytes = 0
+        for (const f of files.values()) {
+          downloadedBytes += f.done
+          totalBytes += Math.max(f.total, f.done)
         }
+        onProgress({
+          downloadedBytes: Math.round(downloadedBytes),
+          totalBytes: Math.round(totalBytes),
+          speedBps: Math.round(speed),
+          etaSeconds: eta > 0 ? Math.round(eta) : null
+        })
       }
-    })
+    }
 
-    proc.stderr.on('data', (chunk: Buffer) => {
-      errorOutput += chunk.toString()
+    proc.stdout.setEncoding('utf8')
+    proc.stdout.on('data', (text: string) => {
+      const lines = (buffered + text).split(/\r?\n/)
+      buffered = lines.pop() || ''
+      lines.forEach(handleLine)
+    })
+    proc.stderr.setEncoding('utf8')
+    proc.stderr.on('data', (text: string) => {
+      errorOutput += text
     })
 
     proc.on('close', (code) => {
       signal.removeEventListener('abort', onAbort)
-      if (code === 0) {
-        resolve()
-      } else {
-        reject(new Error(errorOutput || `Download process exited with code ${code}`))
-      }
+      if (signal.aborted) return reject(new Error('Aborted'))
+      if (buffered) handleLine(buffered)
+      if (code === 0) resolve(finalPath)
+      else reject(new Error(describeError(errorOutput, `yt-dlp exited with code ${code}`)))
     })
-
     proc.on('error', (err) => {
       signal.removeEventListener('abort', onAbort)
       reject(err)
     })
   })
-}
-
-function parseByteStr(str: string): number {
-  if (!str || str === 'NA' || str === 'Unknown') return 0
-  const match = /^([\d.]+)\s*([A-Za-z]+)?/i.exec(str)
-  if (!match) return 0
-  const num = parseFloat(match[1])
-  const unit = (match[2] || '').toUpperCase()
-
-  if (unit.startsWith('K')) return Math.round(num * 1024)
-  if (unit.startsWith('M')) return Math.round(num * 1024 * 1024)
-  if (unit.startsWith('G')) return Math.round(num * 1024 * 1024 * 1024)
-  if (unit.startsWith('T')) return Math.round(num * 1024 * 1024 * 1024 * 1024)
-  return Math.round(num)
-}
-
-function parseEta(str: string): number | null {
-  if (!str || str.includes('Unknown') || str === 'NA') return null
-  const parts = str.split(':').map((p) => parseInt(p, 10))
-  if (parts.length === 2) {
-    return parts[0] * 60 + parts[1]
-  }
-  if (parts.length === 3) {
-    return parts[0] * 3600 + parts[1] * 60 + parts[2]
-  }
-  return null
 }

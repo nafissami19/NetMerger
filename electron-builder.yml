@@ -8,6 +8,8 @@ directories:
 files:
   - out/**/*
   - node_modules/**/*
+  # Shipped once, through extraResources below
+  - '!node_modules/ffmpeg-static/**/*'
   - package.json
 
 extraResources:

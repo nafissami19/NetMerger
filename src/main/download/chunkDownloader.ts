@@ -1,167 +1,170 @@
 import { createWriteStream } from 'node:fs'
-import { request as httpRequest, type ClientRequest } from 'node:http'
+import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { URL } from 'node:url'
 
 export interface DownloadChunkOptions {
   url: string
-  rangeStart: number
-  rangeEnd: number
+  /** First and last byte to request. Omit for servers that cannot serve ranges. */
+  range?: { start: number; end: number; fileSize: number }
   localAddress: string
   partFilePath: string
+  /** Append to the part file instead of replacing it. */
+  append: boolean
   signal: AbortSignal
   onProgress: (bytesRead: number) => void
-  onStallTimeout?: () => void
-  supportsRange?: boolean
 }
 
-const STALL_TIMEOUT_MS = 15000 // 15 seconds without data = stall
+export class HttpStatusError extends Error {
+  constructor(public readonly status: number) {
+    super(`Server responded with HTTP ${status}`)
+  }
+}
 
+/** The server sent the whole file (200) in answer to a request for part of it. */
+export class RangeIgnoredError extends Error {
+  constructor() {
+    super('Server ignored the range request')
+  }
+}
+
+/** Retrying cannot help: the disk is failing or the remote file is a different one now. */
+export class FatalDownloadError extends Error {}
+
+const STALL_TIMEOUT_MS = 15000 // 15 seconds without data = stall
+const MAX_REDIRECTS = 5
+
+export const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 NetMerger/1.0'
+
+/**
+ * Downloads one slice into a part file. Settles only after the part file is closed,
+ * so callers can immediately stat, reopen or delete it.
+ */
 export function downloadChunkToFile(options: DownloadChunkOptions): Promise<void> {
-  const { url, rangeStart, rangeEnd, localAddress, partFilePath, signal, onProgress, supportsRange } = options
+  const { url, range, localAddress, partFilePath, append, signal, onProgress } = options
 
   return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) {
-      return reject(new Error('Aborted'))
-    }
+    if (signal.aborted) return reject(new Error('Aborted'))
 
     let clientReq: ClientRequest | null = null
-    let stallTimer: NodeJS.Timeout | null = null
+    let currentRes: IncomingMessage | null = null
+    let stallTimer: NodeJS.Timeout | undefined
     let settled = false
-    let currentRes: any = null
+    let received = 0
 
-    const writeStream = createWriteStream(partFilePath, { flags: 'w' })
+    const writeStream = createWriteStream(partFilePath, { flags: append ? 'a' : 'w' })
+
+    const finish = (error?: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(stallTimer)
+      signal.removeEventListener('abort', onAbort)
+      const done = () => (error ? reject(error) : resolve())
+      if (error) {
+        currentRes?.destroy()
+        clientReq?.destroy()
+      }
+      if (writeStream.closed) return done()
+      writeStream.once('close', done)
+      writeStream.destroy()
+    }
+
+    const onAbort = () => finish(new Error('Aborted'))
 
     const resetStallWatchdog = () => {
-      if (stallTimer) clearTimeout(stallTimer)
-      stallTimer = setTimeout(() => {
-        if (!settled) {
-          settled = true
-          clientReq?.destroy(new Error(`Connection stalled on interface ${localAddress} (>15s idle)`))
-          currentRes?.destroy()
-          writeStream.destroy()
-          reject(new Error('Connection stalled'))
-        }
-      }, STALL_TIMEOUT_MS)
-    }
-
-    const cleanup = () => {
-      if (stallTimer) clearTimeout(stallTimer)
-      signal.removeEventListener('abort', onAbort)
-    }
-
-    const onAbort = () => {
-      if (!settled) {
-        settled = true
-        cleanup()
-        clientReq?.destroy()
-        currentRes?.destroy()
-        writeStream.destroy()
-        reject(new Error('Aborted'))
-      }
+      clearTimeout(stallTimer)
+      stallTimer = setTimeout(
+        () => finish(new Error(`Connection stalled (no data for ${STALL_TIMEOUT_MS / 1000}s)`)),
+        STALL_TIMEOUT_MS
+      )
     }
 
     signal.addEventListener('abort', onAbort)
     resetStallWatchdog()
 
-    const executeRequest = (targetUrl: string, redirectCount = 0) => {
-      if (redirectCount > 5) {
-        settled = true
-        cleanup()
-        writeStream.destroy()
-        return reject(new Error('Too many redirects in chunk download'))
-      }
+    writeStream.on('error', (err) =>
+      finish(new FatalDownloadError(`Could not write to disk: ${err.message}`))
+    )
+    writeStream.on('finish', () => {
+      const expected = range ? range.end - range.start + 1 : received
+      finish(
+        received === expected
+          ? undefined
+          : new Error(`Incomplete response: got ${received} of ${expected} bytes`)
+      )
+    })
 
-      const parsed = new URL(targetUrl)
-      const isHttps = parsed.protocol === 'https:'
-      const reqFn = isHttps ? httpsRequest : httpRequest
-
+    const executeRequest = (targetUrl: string, redirectCount: number) => {
       const headers: Record<string, string> = {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 NetMerger/1.0'
+        'User-Agent': USER_AGENT,
+        Accept: '*/*',
+        'Accept-Encoding': 'identity'
       }
+      if (range) headers.Range = `bytes=${range.start}-${range.end}`
 
-      if (supportsRange !== false && rangeEnd >= rangeStart && rangeEnd > 0) {
-        headers['Range'] = `bytes=${rangeStart}-${rangeEnd}`
-      }
+      const reqFn = targetUrl.startsWith('https:') ? httpsRequest : httpRequest
+      const req = reqFn(
+        targetUrl,
+        {
+          method: 'GET',
+          headers,
+          // Core magic: Binds this TCP socket directly to the physical interface IP!
+          localAddress: localAddress || undefined,
+          // An IPv4-bound socket cannot connect to an IPv6 address, so never resolve to one.
+          family: localAddress ? 4 : undefined
+        },
+        (res) => {
+          if (settled) return void res.destroy()
+          const status = res.statusCode || 0
 
-      const requestOptions = {
-        method: 'GET',
-        headers,
-        // Core magic: Binds this TCP socket directly to the physical interface IP!
-        localAddress: localAddress || undefined
-      }
-
-      try {
-        clientReq = reqFn(targetUrl, requestOptions, (res) => {
-          currentRes = res
-
-          // Handle 3xx Redirects
-          if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            const nextUrl = new URL(res.headers.location, targetUrl).href
+          if (status >= 300 && status < 400 && res.headers.location) {
             res.resume()
-            return executeRequest(nextUrl, redirectCount + 1)
+            if (redirectCount >= MAX_REDIRECTS) return finish(new Error('Too many redirects'))
+            try {
+              return executeRequest(new URL(res.headers.location, targetUrl).href, redirectCount + 1)
+            } catch (err) {
+              return finish(err as Error)
+            }
           }
 
-          // Range requests should answer 206, standard streams should answer 200
-          if (res.statusCode && res.statusCode >= 400) {
-            settled = true
-            cleanup()
-            writeStream.destroy()
-            return reject(new Error(`Server responded with HTTP ${res.statusCode}`))
+          currentRes = res
+          res.on('error', finish)
+
+          if (status !== 200 && status !== 206) return finish(new HttpStatusError(status))
+
+          if (range) {
+            const wholeFile = range.start === 0 && range.end === range.fileSize - 1
+            if (status === 200) {
+              if (!wholeFile) return finish(new RangeIgnoredError())
+            } else {
+              const match = /bytes (\d+)-\d+\/(\d+|\*)/.exec(res.headers['content-range'] || '')
+              if (match && match[2] !== '*' && Number(match[2]) !== range.fileSize) {
+                return finish(
+                  new FatalDownloadError('The file changed on the server. Remove it and add it again.')
+                )
+              }
+              if (match && Number(match[1]) !== range.start) return finish(new RangeIgnoredError())
+            }
           }
 
           res.on('data', (chunk: Buffer) => {
+            if (settled) return
             resetStallWatchdog()
+            received += chunk.length
             onProgress(chunk.length)
           })
-
           res.pipe(writeStream)
-
-          writeStream.on('finish', () => {
-            if (!settled) {
-              settled = true
-              cleanup()
-              resolve()
-            }
-          })
-
-          writeStream.on('error', (err) => {
-            if (!settled) {
-              settled = true
-              cleanup()
-              clientReq?.destroy()
-              reject(err)
-            }
-          })
-
-          res.on('error', (err) => {
-            if (!settled) {
-              settled = true
-              cleanup()
-              writeStream.destroy()
-              reject(err)
-            }
-          })
-        })
-
-        clientReq.on('error', (err) => {
-          if (!settled) {
-            settled = true
-            cleanup()
-            writeStream.destroy()
-            reject(err)
-          }
-        })
-
-        clientReq.end()
-      } catch (err) {
-        cleanup()
-        writeStream.destroy()
-        reject(err)
-      }
+        }
+      )
+      clientReq = req
+      req.on('error', finish)
+      req.end()
     }
 
-    executeRequest(url, 0)
+    try {
+      executeRequest(url, 0)
+    } catch (err) {
+      finish(err as Error)
+    }
   })
 }

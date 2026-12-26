@@ -3,14 +3,26 @@ import type { NetworkManager } from './network/interfaces'
 import type { DownloadManager } from './download/downloadManager'
 import { probeUrl } from './download/probe'
 
+const LOCAL_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1)(:\d+)?$/
+
+/**
+ * Development-only bridge that lets the UI run in a normal browser (`npm run dev:web`).
+ * It can write files, so it must never answer other websites or other computers.
+ */
 export function startApiServer(
   networkManager: NetworkManager,
   downloadManager: DownloadManager,
   port = 5174
 ) {
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    // Set CORS headers
-    res.setHeader('Access-Control-Allow-Origin', '*')
+    const origin = req.headers.origin
+    if ((origin && !LOCAL_ORIGIN.test(origin)) || !LOCAL_HOST.test(req.headers.host || '')) {
+      res.writeHead(403)
+      res.end()
+      return
+    }
+    if (origin) res.setHeader('Access-Control-Allow-Origin', origin)
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
 
@@ -63,15 +75,16 @@ export function startApiServer(
           const probe = await probeUrl(data.url)
           const filename = data.customFilename || probe.filename
           const id = await downloadManager.createDownload(
-            data.url,
+            probe.url,
             filename,
             probe.totalBytes,
-            data.destinationDir || process.env.USERPROFILE + '\\Downloads',
+            data.destinationDir,
             probe.supportsRange,
             probe.etag,
             probe.lastModified,
             probe.isMediaPlatform,
-            probe.thumbnail
+            probe.thumbnail,
+            data.url
           )
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ id }))
@@ -116,7 +129,7 @@ export function startApiServer(
     }
   })
 
-  server.listen(port, () => {
+  server.listen(port, '127.0.0.1', () => {
     console.log(`[API Server] Running at http://localhost:${port}`)
   })
 

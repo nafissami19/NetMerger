@@ -9,7 +9,11 @@ import { startApiServer } from './apiServer'
 let mainWindow: BrowserWindow | null = null
 const networkManager = new NetworkManager()
 const downloadManager = new DownloadManager(networkManager)
-let apiServer: any = null
+let apiServer: ReturnType<typeof startApiServer> | null = null
+
+function sendToWindow(channel: string, payload: unknown) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload)
+}
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged
 
@@ -53,8 +57,12 @@ if (!gotTheLock) {
       mainWindow?.show()
     })
 
+    mainWindow.on('closed', () => {
+      mainWindow = null
+    })
+
     mainWindow.webContents.setWindowOpenHandler((details) => {
-      shell.openExternal(details.url)
+      if (/^https?:\/\//i.test(details.url)) shell.openExternal(details.url)
       return { action: 'deny' }
     })
 
@@ -73,12 +81,12 @@ if (!gotTheLock) {
 
   ipcMain.handle('network:toggle', async (_, id: string, enabled: boolean) => {
     networkManager.toggleInterface(id, enabled)
-    mainWindow?.webContents.send('network:updated', await networkManager.refreshInterfaces())
+    sendToWindow('network:updated', await networkManager.refreshInterfaces())
   })
 
   ipcMain.handle('network:setColor', async (_, id: string, color: string) => {
     networkManager.setInterfaceColor(id, color)
-    mainWindow?.webContents.send('network:updated', await networkManager.refreshInterfaces())
+    sendToWindow('network:updated', await networkManager.refreshInterfaces())
   })
 
   ipcMain.handle('download:probe', async (_, url: string) => {
@@ -117,7 +125,8 @@ if (!gotTheLock) {
         probe.etag,
         probe.lastModified,
         probe.isMediaPlatform,
-        probe.thumbnail
+        probe.thumbnail,
+        url
       )
     }
   )
@@ -144,19 +153,20 @@ if (!gotTheLock) {
 
   // Broadcast download updates to UI
   downloadManager.setOnUpdate((tasks) => {
-    mainWindow?.webContents.send('download:updated', tasks)
+    sendToWindow('download:updated', tasks)
   })
 
   // Broadcast interface speed updates every 2 seconds
   setInterval(async () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       const ifaces = await networkManager.refreshInterfaces()
-      mainWindow.webContents.send('network:updated', ifaces)
+      sendToWindow('network:updated', ifaces)
     }
   }, 2000)
 
-  apiServer = startApiServer(networkManager, downloadManager, 5174)
+  if (!app.isPackaged) apiServer = startApiServer(networkManager, downloadManager, 5174)
 
+  void downloadManager.restore()
   createWindow()
 
   app.on('activate', function () {

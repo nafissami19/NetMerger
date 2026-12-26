@@ -9,6 +9,11 @@ interface Props {
   onStart: (url: string, destinationDir: string, customFilename?: string) => Promise<void>
 }
 
+/** Drops the "Error invoking remote method" wrapper Electron puts around IPC errors. */
+function cleanError(err: any, fallback: string): string {
+  return err?.message?.replace(/^Error invoking remote method '[^']*': (Error: )?/, '') || fallback
+}
+
 export const AddDownloadModal: React.FC<Props> = ({ isOpen, onClose, onStart }) => {
   const [url, setUrl] = useState('')
   const [probing, setProbing] = useState(false)
@@ -18,6 +23,8 @@ export const AddDownloadModal: React.FC<Props> = ({ isOpen, onClose, onStart }) 
   const [destinationDir, setDestinationDir] = useState('')
   const [starting, setStarting] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+  // Only the newest probe may fill in the form
+  const probeId = useRef(0)
 
   useEffect(() => {
     if (isOpen) {
@@ -33,19 +40,24 @@ export const AddDownloadModal: React.FC<Props> = ({ isOpen, onClose, onStart }) 
   if (!isOpen) return null
 
   const handleProbe = async (targetUrl: string) => {
-    if (!targetUrl.trim().startsWith('http')) return
+    if (!/^https?:\/\//i.test(targetUrl.trim())) {
+      setProbeError('Enter a link that starts with http:// or https://')
+      return
+    }
+    const id = ++probeId.current
     setProbing(true)
     setProbeError(null)
     setProbeResult(null)
 
     try {
       const res = await window.api.probeUrl(targetUrl.trim())
+      if (id !== probeId.current) return
       setProbeResult(res)
       setCustomFilename(res.filename)
     } catch (err: any) {
-      setProbeError(err?.message || 'Failed to probe URL')
+      if (id === probeId.current) setProbeError(cleanError(err, 'Failed to probe URL'))
     } finally {
-      setProbing(false)
+      if (id === probeId.current) setProbing(false)
     }
   }
 
@@ -74,7 +86,7 @@ export const AddDownloadModal: React.FC<Props> = ({ isOpen, onClose, onStart }) 
       setCustomFilename('')
       onClose()
     } catch (err: any) {
-      setProbeError(err?.message || 'Could not start download')
+      setProbeError(cleanError(err, 'Could not start download'))
     } finally {
       setStarting(false)
     }
@@ -120,7 +132,12 @@ export const AddDownloadModal: React.FC<Props> = ({ isOpen, onClose, onStart }) 
                 value={url}
                 onChange={(e) => {
                   setUrl(e.target.value)
-                  if (probeResult) setProbeResult(null)
+                  // Details of the previous link must not be applied to this one
+                  probeId.current++
+                  setProbing(false)
+                  setProbeResult(null)
+                  setProbeError(null)
+                  setCustomFilename('')
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
@@ -164,6 +181,13 @@ export const AddDownloadModal: React.FC<Props> = ({ isOpen, onClose, onStart }) 
             </div>
           )}
 
+          {probeResult?.webPageMessage && (
+            <div className="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 rounded-xl p-3 font-medium">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{probeResult.webPageMessage}</span>
+            </div>
+          )}
+
           {/* Media Platform Preview */}
           {probeResult?.isMediaPlatform && (
             <div className="bg-slate-50 dark:bg-slate-950 border border-indigo-200 dark:border-indigo-500/30 rounded-xl p-3.5 space-y-3">
@@ -198,7 +222,7 @@ export const AddDownloadModal: React.FC<Props> = ({ isOpen, onClose, onStart }) 
                     Format
                   </span>
                   <span className="text-slate-800 dark:text-slate-200 font-semibold">
-                    Best Quality MP4 (Video + Audio)
+                    Best Quality ({(probeResult.filename.split('.').pop() || 'mp4').toUpperCase()})
                   </span>
                 </div>
                 <div className="bg-white dark:bg-slate-900/80 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800">

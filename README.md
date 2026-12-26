@@ -6,7 +6,7 @@
 
 [![Version](https://img.shields.io/badge/version-1.0.0-blue.svg?style=for-the-badge)](https://github.com/nafissami19/NetMerger/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows-0078D6.svg?style=for-the-badge&logo=windows)](https://github.com/nafissami19/NetMerger/releases)
-[![Electron](https://img.shields.io/badge/Electron-34-47848F.svg?style=for-the-badge&logo=electron)](https://www.electronjs.org/)
+[![Electron](https://img.shields.io/badge/Electron-45-47848F.svg?style=for-the-badge&logo=electron)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-18-61DAFB.svg?style=for-the-badge&logo=react)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6.svg?style=for-the-badge&logo=typescript)](https://www.typescriptlang.org/)
 [![TailwindCSS](https://img.shields.io/badge/Tailwind-3.4-38B2AC.svg?style=for-the-badge&logo=tailwind-css)](https://tailwindcss.com/)
@@ -127,7 +127,7 @@ Pre-built binaries for 64-bit Windows are available on the [Releases](https://gi
 
 ### Prerequisites
 - **Operating System**: Windows 10 or Windows 11 (64-bit)
-- **Node.js**: v18.0.0 or higher
+- **Node.js**: v22.12.0 or higher
 - **Git**
 
 ### 1. Clone the repository

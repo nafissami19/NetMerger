@@ -6,6 +6,8 @@ export interface NetworkInterfaceInfo {
   description: string
   ip: string
   kind: NetworkInterfaceKind
+  /** False when Windows has no internet route through this adapter; undefined when unknown */
+  hasInternetRoute?: boolean
   enabled: boolean
   color: string
   currentSpeedBps: number
@@ -34,7 +36,10 @@ export interface ChunkInfo {
 
 export interface DownloadTask {
   id: string
+  /** Where the bytes come from, after redirects */
   url: string
+  /** The link the user pasted; yields a fresh `url` when that one expires */
+  sourceUrl?: string
   filename: string
   destinationPath: string
   totalBytes: number

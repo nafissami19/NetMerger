@@ -121,7 +121,7 @@ export default function App() {
   })
 
   return (
-    <div className="flex flex-col min-h-screen bg-[#f1f5f9] dark:bg-[#090d16] text-slate-900 dark:text-slate-100 font-sans select-none transition-colors">
+    <div className="flex flex-col h-screen bg-[#f1f5f9] dark:bg-[#090d16] text-slate-900 dark:text-slate-100 font-sans select-none transition-colors">
       {/* Top Navbar */}
       <Navbar
         totalSpeedBps={totalSpeedBps}
@@ -138,7 +138,7 @@ export default function App() {
       />
 
       {/* Main Content Area - Expands gracefully on widescreen & fullscreen */}
-      <main className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 max-w-[1560px] w-full mx-auto">
+      <main className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 max-w-[1560px] w-full mx-auto">
         {/* Signature Plexo Network Convergence & Throughput Header */}
         <NetworkConvergenceHeader
           interfaces={interfaces}
