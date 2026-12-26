@@ -41,21 +41,12 @@ jobs:
             dist/*.exe
             dist/*.blockmap
           name: NetMerger ${{ github.ref_name }}
+          generate_release_notes: true
           body: |
-            ### 🌐 NetMerger ${{ github.ref_name }}
-            
-            First official public release of **NetMerger** — a free, open-source download accelerator that combines multiple internet connections (Wi-Fi, Ethernet, Mobile USB Tethering) simultaneously for maximum download speed.
-            
-            #### 📦 Downloads:
-            - **`NetMerger 1.0.0.exe`**: Standalone portable version. Zero installation required, double-click to run anywhere.
-            - **`NetMerger Setup 1.0.0.exe`**: Full Windows installer with Start Menu and Desktop shortcuts.
-            
-            #### ⚡ Highlights:
-            - **100% Free & Zero Runtime AI**: Pure local systems networking with local TCP socket binding.
-            - **Multi-NIC Aggregation**: Combine broadband, Wi-Fi, Ethernet, and cellular 4G/5G USB tethering concurrently.
-            - **Universal Media Downloader**: Built-in local `yt-dlp` and `ffmpeg` engine for YouTube, TikTok, Reddit, X (Twitter), and direct parallel file slicing.
-            - **Plexo Telemetry**: Real-time bezier convergence flow chart, aggregate bandwidth counters, throughput wave chart, and signature 160-block live chunk matrix.
-            - **Crash-Resilient**: Chunk-level pause, resume, and retry recovery.
+            **`NetMerger Setup`** installs the app with Start Menu and desktop shortcuts.
+            The other **`NetMerger`** `.exe` is portable: run it from anywhere, nothing to install.
+
+            The files are not code-signed, so Windows may show a SmartScreen warning.
           draft: false
           prerelease: false
         env:

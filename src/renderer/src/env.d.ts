@@ -1,8 +1,8 @@
 /// <reference types="vite/client" />
-import type { ElectronAPI } from '../../shared/types'
+import type { WindowApi } from '../../shared/types'
 
 declare global {
   interface Window {
-    api: ElectronAPI
+    api: WindowApi
   }
 }

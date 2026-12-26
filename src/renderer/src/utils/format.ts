@@ -1,51 +1,42 @@
-export function formatBytes(bytes: number, decimals = 1): string {
-  if (!bytes || bytes <= 0) return '0 B'
-  const k = 1024
-  const dm = decimals < 0 ? 0 : decimals
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  const idx = Math.min(i, sizes.length - 1)
-  return `${parseFloat((bytes / Math.pow(k, idx)).toFixed(dm))} ${sizes[idx]}`
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 KB'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  let value = bytes
+  while (value >= 1000 && i < units.length - 1) {
+    value /= 1024
+    i++
+  }
+  return `${value >= 100 || i === 0 ? Math.round(value) : value.toFixed(1)} ${units[i]}`
 }
 
-export function formatSpeed(bytesPerSec: number): string {
-  if (!bytesPerSec || bytesPerSec <= 0) return '0 KB/s'
-  return `${formatBytes(bytesPerSec)}/s`
+export const formatSpeed = (bps: number) => `${formatBytes(bps)}/s`
+
+export function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 60) return `${s} s`
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`
 }
 
-export function formatDuration(seconds: number | null): string {
-  if (seconds === null || seconds === undefined || !isFinite(seconds) || seconds < 0) {
-    return '--:--'
-  }
-  const s = Math.round(seconds)
-  const hrs = Math.floor(s / 3600)
-  const mins = Math.floor((s % 3600) / 60)
-  const secs = s % 60
-
-  if (hrs > 0) {
-    return `${hrs}h ${mins.toString().padStart(2, '0')}m`
-  }
-  return `${mins}:${secs.toString().padStart(2, '0')}`
+export function formatWhen(timestamp: number): string {
+  const date = new Date(timestamp)
+  const time = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  return date.toDateString() === new Date().toDateString()
+    ? time
+    : `${date.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${time}`
 }
 
-export function formatSpeedSplit(bytesPerSec: number): { value: string; unit: string } {
-  if (!bytesPerSec || bytesPerSec <= 0) return { value: '0.0', unit: 'MB/s' }
-  const mb = bytesPerSec / (1024 * 1024)
-  if (mb >= 0.1) {
-    return { value: mb.toFixed(1), unit: 'MB/s' }
-  }
-  const kb = bytesPerSec / 1024
-  if (kb >= 0.1) {
-    return { value: kb.toFixed(1), unit: 'KB/s' }
-  }
-  return { value: bytesPerSec.toFixed(0), unit: 'B/s' }
-}
+/** Every distinct http(s) link in a piece of text. */
+export const findLinks = (text: string): string[] => [
+  ...new Set(text.match(/https?:\/\/[^\s"'<>]+/gi) ?? [])
+]
 
-export function getFileExtension(filename: string): string {
-  if (!filename) return 'FILE'
-  const match = /\.([a-zA-Z0-9]+)$/.exec(filename)
-  if (match && match[1]) {
-    return match[1].toUpperCase().slice(0, 4)
-  }
-  return 'FILE'
-}
+/** Drops the "Error invoking remote method" wrapper Electron puts around errors. */
+export const errorText = (err: unknown): string =>
+  (err instanceof Error ? err.message : String(err)).replace(
+    /^Error invoking remote method '[^']*': (\w*Error: )?/,
+    ''
+  )
+
+export const laneColor = (slot: number | undefined) => `var(--lane-${slot ?? 0})`

@@ -2,13 +2,13 @@ import { promises as fs, createReadStream, createWriteStream, existsSync } from 
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { app } from 'electron'
-import type { ChunkInfo, DownloadTask } from '../../shared/types'
+import type { ChunkInfo, DownloadTask, MediaQuality, NetworkInterfaceInfo, ProbeResult } from '../../shared/types'
+import { JsonFile } from '../jsonFile'
 import type { NetworkManager } from '../network/interfaces'
 import { RangeIgnoredError } from './chunkDownloader'
 import { sanitizeFilename, uniquePath } from './filenames'
 import { downloadMedia } from './mediaExtractor'
 import { probeUrl } from './probe'
-import { TaskStore } from './taskStore'
 import { partPath, syncChunksWithDisk, transferChunks } from './transfer'
 
 const CHUNK_SIZE = 8 * 1024 * 1024 // 8 MB default chunk size
@@ -45,35 +45,62 @@ function planChunks(totalBytes: number, ranged: boolean): ChunkInfo[] {
   return chunks
 }
 
+export interface NewTask {
+  probe: Pick<ProbeResult, 'url' | 'totalBytes' | 'supportsRange'> & Partial<ProbeResult>
+  /** The link the user pasted */
+  sourceUrl: string
+  filename: string
+  destinationDir: string
+  quality?: MediaQuality
+}
+
+export interface ManagerOptions {
+  storageDir: string
+  maxActive?: () => number
+}
+
+const isRunning = (t: DownloadTask) => t.status === 'downloading' || t.status === 'merging'
+
 export class DownloadManager {
   private tasks: Map<string, DownloadTask> = new Map()
   private abortControllers: Map<string, AbortController> = new Map()
   /** The current run of each task, so a new one never overlaps the one it replaces. */
   private runs: Map<string, Promise<void>> = new Map()
   private speedSamples: Map<string, { bytes: number; lastTime: number }> = new Map()
-  private onUpdateCallback?: (tasks: DownloadTask[]) => void
+  /** Tasks that ran before, whose remote file must be checked before continuing */
+  private resuming: Set<string> = new Set()
+  private onUpdateCallback?: () => void
+  private onFinishedCallback?: (task: DownloadTask) => void
   private readonly storageDir: string
-  private readonly store: TaskStore
+  private readonly maxActive: () => number
+  private readonly store: JsonFile<DownloadTask[]>
 
   constructor(
     private networkManager: NetworkManager,
-    storageDir?: string
+    options: ManagerOptions
   ) {
-    this.storageDir = storageDir || app.getPath('userData')
-    this.store = new TaskStore(this.storageDir)
+    this.storageDir = options.storageDir
+    this.maxActive = options.maxActive ?? (() => Infinity)
+    this.store = new JsonFile(path.join(this.storageDir, 'downloads.json'))
     this.startGlobalSpeedTicker()
   }
 
-  public setOnUpdate(cb: (tasks: DownloadTask[]) => void) {
+  public setOnUpdate(cb: () => void) {
     this.onUpdateCallback = cb
   }
 
+  /** Called when a download completes or fails, not when the user stops it. */
+  public setOnFinished(cb: (task: DownloadTask) => void) {
+    this.onFinishedCallback = cb
+  }
+
   private notify() {
-    this.onUpdateCallback?.(this.getAllTasks())
+    this.onUpdateCallback?.()
   }
 
   /** Call whenever a task is added, removed or changes status. */
   private commit() {
+    this.startQueued()
     this.notify()
     void this.store.save(this.getAllTasks())
   }
@@ -86,10 +113,13 @@ export class DownloadManager {
     return this.tasks.get(id)
   }
 
-  /** Brings back the downloads of the previous session. Unfinished ones come back paused. */
-  public async restore(): Promise<void> {
-    for (const task of await this.store.load()) {
+  /** Brings back the previous session. Interrupted downloads come back paused, or continue. */
+  public async restore(resumeInterrupted = false): Promise<void> {
+    const stored = this.store.read()
+    const interrupted: string[] = []
+    for (const task of Array.isArray(stored) ? stored : []) {
       if (this.tasks.has(task.id)) continue
+      if (isRunning(task) || task.status === 'queued') interrupted.push(task.id)
       if (task.status !== 'completed' && task.status !== 'error') task.status = 'paused'
       task.speedBps = 0
       task.etaSeconds = null
@@ -99,6 +129,7 @@ export class DownloadManager {
       this.tasks.set(task.id, task)
       this.speedSamples.set(task.id, { bytes: 0, lastTime: Date.now() })
     }
+    if (resumeInterrupted) for (const id of interrupted) await this.resumeDownload(id)
     this.notify()
   }
 
@@ -129,46 +160,41 @@ export class DownloadManager {
     }, 1000).unref()
   }
 
-  public async createDownload(
-    url: string,
-    filename: string,
-    totalBytes: number,
-    destinationDir: string,
-    supportsRange: boolean,
-    etag: string | null = null,
-    lastModified: string | null = null,
-    isMediaPlatform = false,
-    thumbnail?: string,
-    sourceUrl = url
-  ): Promise<string> {
+  public async createDownload(input: NewTask): Promise<string> {
+    const { probe, quality } = input
     const id = `dl_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
-    const dir =
-      destinationDir && path.isAbsolute(destinationDir) ? destinationDir : app.getPath('downloads')
-    const destinationPath = this.freePath(dir, sanitizeFilename(filename))
+    const dir = path.isAbsolute(input.destinationDir) ? input.destinationDir : app.getPath('downloads')
+    let filename = sanitizeFilename(input.filename)
+    // The size and extension found by the probe describe the best quality
+    const converted = probe.isMediaPlatform && quality !== undefined && quality !== 'best'
+    if (quality === 'audio') filename = filename.replace(/\.[A-Za-z0-9]{2,5}$/, '') + '.mp3'
+    const totalBytes = converted ? 0 : probe.totalBytes
+    const destinationPath = this.freePath(dir, filename)
 
     const task: DownloadTask = {
       id,
-      url,
-      sourceUrl,
+      url: probe.url,
+      sourceUrl: input.sourceUrl,
       filename: path.basename(destinationPath),
       destinationPath,
       totalBytes,
       downloadedBytes: 0,
-      status: 'idle',
-      supportsRange,
-      etag,
-      lastModified,
-      chunks: planChunks(totalBytes, supportsRange && !isMediaPlatform),
+      status: 'queued',
+      supportsRange: probe.supportsRange,
+      etag: probe.etag,
+      lastModified: probe.lastModified,
+      chunks: planChunks(totalBytes, probe.supportsRange && !probe.isMediaPlatform),
       speedBps: 0,
       etaSeconds: null,
       createdAt: Date.now(),
-      isMediaPlatform,
-      thumbnail
+      isMediaPlatform: probe.isMediaPlatform,
+      quality,
+      thumbnail: probe.thumbnail
     }
 
     this.tasks.set(id, task)
     this.speedSamples.set(id, { bytes: 0, lastTime: Date.now() })
-    this.start(task)
+    this.enqueue(task)
     return id
   }
 
@@ -188,13 +214,32 @@ export class DownloadManager {
     return path.join(this.storageDir, 'downloads', taskId)
   }
 
-  private start(task: DownloadTask, resuming = false) {
+  private enqueue(task: DownloadTask) {
+    task.status = 'queued'
+    task.errorMessage = undefined
+    this.commit()
+  }
+
+  /** Starts waiting downloads, oldest first, while there are free places. */
+  public startQueued() {
+    const tasks = this.getAllTasks()
+    let free = this.maxActive() - tasks.filter(isRunning).length
+    for (const task of tasks) {
+      if (free <= 0) return
+      if (task.status !== 'queued') continue
+      free--
+      this.start(task)
+    }
+  }
+
+  private start(task: DownloadTask) {
+    const resuming = this.resuming.delete(task.id)
     const abort = new AbortController()
     const previous = this.runs.get(task.id)
     this.abortControllers.set(task.id, abort)
     task.status = 'downloading'
-    task.errorMessage = undefined
-    this.commit()
+    const sample = this.speedSamples.get(task.id)
+    if (sample) Object.assign(sample, { bytes: 0, lastTime: Date.now() })
 
     const run = (async () => {
       await previous
@@ -204,6 +249,7 @@ export class DownloadManager {
         else await this.runDirect(task, abort.signal, resuming)
         if (abort.signal.aborted) return
         task.status = 'completed'
+        task.completedAt = Date.now()
       } catch (err: any) {
         if (abort.signal.aborted) return
         task.status = 'error'
@@ -212,6 +258,7 @@ export class DownloadManager {
       task.speedBps = 0
       task.etaSeconds = null
       this.commit()
+      this.onFinishedCallback?.(task)
     })()
     this.runs.set(task.id, run)
   }
@@ -222,7 +269,7 @@ export class DownloadManager {
     const chunk = task.chunks[0]
     chunk.status = 'downloading'
     chunk.assignedInterfaceId = iface.id
-    chunk.assignedColor = iface.color
+    chunk.adapter = iface.name
 
     let counted = 0
     const finalPath = await downloadMedia(
@@ -232,7 +279,7 @@ export class DownloadManager {
         if (signal.aborted) return
         if (prog.downloadedBytes > counted) {
           // The first report after a resume includes bytes from the earlier session
-          if (counted > 0) this.networkManager.recordBytes(iface.id, prog.downloadedBytes - counted)
+          if (counted > 0) this.countBytes(task, iface, prog.downloadedBytes - counted)
           counted = prog.downloadedBytes
         }
         task.downloadedBytes = chunk.downloadedBytes = prog.downloadedBytes
@@ -242,7 +289,7 @@ export class DownloadManager {
         this.notify()
       },
       signal,
-      iface.ip
+      { quality: task.quality, sourceAddress: iface.ip, limitBps: iface.limitBps }
     )
 
     const { size } = await fs.stat(finalPath)
@@ -251,6 +298,12 @@ export class DownloadManager {
     task.downloadedBytes = task.totalBytes = size
     chunk.downloadedBytes = chunk.totalBytes = size
     chunk.status = 'completed'
+  }
+
+  private countBytes(task: DownloadTask, iface: NetworkInterfaceInfo, bytes: number): number {
+    const totals = (task.adapterBytes ??= {})
+    totals[iface.name] = (totals[iface.name] ?? 0) + bytes
+    return this.networkManager.recordBytes(iface.id, bytes)
   }
 
   private async pickMediaInterface() {
@@ -271,10 +324,10 @@ export class DownloadManager {
 
     const hooks = {
       getInterfaces: () => this.networkManager.getActiveInterfaces(),
-      onBytes: (interfaceId: string, bytes: number) => {
+      onBytes: (iface: NetworkInterfaceInfo, bytes: number) => {
         const sample = this.speedSamples.get(task.id)
         if (sample) sample.bytes += bytes
-        this.networkManager.recordBytes(interfaceId, bytes)
+        return this.countBytes(task, iface, bytes)
       },
       onChange: () => this.notify()
     }
@@ -358,8 +411,9 @@ export class DownloadManager {
 
   public async pauseDownload(id: string) {
     const task = this.tasks.get(id)
-    if (!task || task.status !== 'downloading') return
+    if (!task || (task.status !== 'downloading' && task.status !== 'queued')) return
 
+    if (task.status === 'downloading') this.resuming.add(id)
     task.status = 'paused'
     task.speedBps = 0
     task.etaSeconds = null
@@ -370,7 +424,24 @@ export class DownloadManager {
   public async resumeDownload(id: string) {
     const task = this.tasks.get(id)
     if (!task || (task.status !== 'paused' && task.status !== 'error')) return
-    this.start(task, true)
+    this.resuming.add(id)
+    this.enqueue(task)
+  }
+
+  public async pauseAll() {
+    // Waiting ones first, or they would take the places that become free
+    const tasks = this.getAllTasks()
+    for (const t of tasks) if (t.status === 'queued') await this.pauseDownload(t.id)
+    for (const t of tasks) await this.pauseDownload(t.id)
+  }
+
+  public async resumeAll() {
+    for (const t of this.getAllTasks()) await this.resumeDownload(t.id)
+  }
+
+  /** Forgets completed downloads. The files stay. */
+  public async clearFinished() {
+    for (const t of this.getAllTasks()) if (t.status === 'completed') await this.cancelDownload(t.id)
   }
 
   public async cancelDownload(id: string) {
@@ -382,6 +453,7 @@ export class DownloadManager {
     this.tasks.delete(id)
     this.abortControllers.delete(id)
     this.speedSamples.delete(id)
+    this.resuming.delete(id)
     this.commit()
 
     // Wait until the files are closed; Windows cannot delete open ones

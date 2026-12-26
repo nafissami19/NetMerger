@@ -1,188 +1,177 @@
-import { app, shell, BrowserWindow, ipcMain, dialog } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, nativeTheme, Notification, powerSaveBlocker } from 'electron'
 import { join } from 'path'
-import { existsSync } from 'fs'
-import { NetworkManager } from './network/interfaces'
-import { DownloadManager } from './download/downloadManager'
-import { probeUrl } from './download/probe'
+import { API_METHODS, type DownloadTask } from '../shared/types'
+import { createApi } from './api'
 import { startApiServer } from './apiServer'
+import { DownloadManager } from './download/downloadManager'
+import { toView } from './download/view'
+import { NetworkManager } from './network/interfaces'
+import { SettingsStore } from './settings'
+
+const TITLE_BAR_HEIGHT = 44
+const UI_UPDATE_MS = 250
 
 let mainWindow: BrowserWindow | null = null
-const networkManager = new NetworkManager()
-const downloadManager = new DownloadManager(networkManager)
-let apiServer: ReturnType<typeof startApiServer> | null = null
 
 function sendToWindow(channel: string, payload: unknown) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload)
 }
 
-const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged
+function focusWindow() {
+  if (!mainWindow) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
 
-const gotTheLock = app.requestSingleInstanceLock()
+/** Keep in step with --bg and --muted in index.css */
+const windowColors = () =>
+  nativeTheme.shouldUseDarkColors
+    ? { background: '#0f0f10', symbols: '#9c9c9c' }
+    : { background: '#f1f2f3', symbols: '#666666' }
 
-if (!gotTheLock) {
-  app.quit()
-} else {
-  app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.focus()
+const titleBarOverlay = () => {
+  const { background, symbols } = windowColors()
+  return { color: background, symbolColor: symbols, height: TITLE_BAR_HEIGHT }
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1100,
+    height: 760,
+    minWidth: 860,
+    minHeight: 560,
+    show: false,
+    autoHideMenuBar: true,
+    title: 'NetMerger',
+    icon: app.isPackaged ? undefined : join(import.meta.dirname, '../../build/icon.png'),
+    backgroundColor: windowColors().background,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: titleBarOverlay(),
+    webPreferences: {
+      preload: join(import.meta.dirname, '../preload/index.mjs'),
+      sandbox: false,
+      contextIsolation: true
     }
   })
 
-  function createWindow(): void {
-    mainWindow = new BrowserWindow({
-      width: 1100,
-      height: 740,
-      minWidth: 850,
-      minHeight: 580,
-      show: false,
-      autoHideMenuBar: true,
-      title: 'NetMerger',
-      titleBarStyle: 'hidden',
-      titleBarOverlay: {
-        color: '#00000000',
-        symbolColor: '#94a3b8',
-        height: 44
-      },
-      webPreferences: {
-        preload: existsSync(join(__dirname, '../preload/index.mjs'))
-          ? join(__dirname, '../preload/index.mjs')
-          : join(__dirname, '../preload/index.js'),
-        sandbox: false,
-        contextIsolation: true
-      }
-    })
+  mainWindow.on('ready-to-show', () => mainWindow?.show())
+  mainWindow.on('closed', () => {
+    mainWindow = null
+  })
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  // A link dropped outside the page's own drop target must not replace the app
+  mainWindow.webContents.on('will-navigate', (event) => event.preventDefault())
 
-    mainWindow.on('ready-to-show', () => {
-      mainWindow?.show()
-    })
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (!app.isPackaged && devUrl) mainWindow.loadURL(devUrl)
+  else mainWindow.loadFile(join(import.meta.dirname, '../renderer/index.html'))
+}
 
-    mainWindow.on('closed', () => {
-      mainWindow = null
-    })
+function main() {
+  app.setAppUserModelId('com.netmerger.app') // Needed for notifications on Windows
 
-    mainWindow.webContents.setWindowOpenHandler((details) => {
-      if (/^https?:\/\//i.test(details.url)) shell.openExternal(details.url)
-      return { action: 'deny' }
-    })
+  const storageDir = app.getPath('userData')
+  const settings = new SettingsStore(storageDir, {
+    downloadDir: app.getPath('downloads'),
+    maxActiveDownloads: 3,
+    notifyWhenDone: true,
+    resumeOnStart: false,
+    theme: 'system'
+  })
+  const network = new NetworkManager(settings)
+  const downloads = new DownloadManager(network, {
+    storageDir,
+    maxActive: () => settings.get().maxActiveDownloads
+  })
 
-    if (isDev && process.env['ELECTRON_RENDERER_URL']) {
-      mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
-    } else {
-      mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+  const applySettings = () => {
+    nativeTheme.themeSource = settings.get().theme
+    downloads.startQueued()
+  }
+  const sendInterfaces = async () => sendToWindow('interfaces', await network.refreshInterfaces())
+
+  let sleepBlocker: number | null = null
+  const updateShell = (tasks: DownloadTask[]) => {
+    const active = tasks.filter((t) => t.status === 'downloading' || t.status === 'merging')
+    if (active.length > 0 && sleepBlocker === null) {
+      sleepBlocker = powerSaveBlocker.start('prevent-app-suspension')
+    } else if (active.length === 0 && sleepBlocker !== null) {
+      powerSaveBlocker.stop(sleepBlocker)
+      sleepBlocker = null
     }
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    const total = active.reduce((sum, t) => sum + t.totalBytes, 0)
+    const done = active.reduce((sum, t) => sum + t.downloadedBytes, 0)
+    // -1 removes the taskbar bar, above 1 shows it as indeterminate
+    mainWindow.setProgressBar(active.length === 0 ? -1 : total > 0 ? Math.min(1, done / total) : 2)
   }
 
-  app.whenReady().then(() => {
-  // Register IPC handlers
-  ipcMain.handle('network:getInterfaces', async () => {
-    return await networkManager.refreshInterfaces()
-  })
-
-  ipcMain.handle('network:toggle', async (_, id: string, enabled: boolean) => {
-    networkManager.toggleInterface(id, enabled)
-    sendToWindow('network:updated', await networkManager.refreshInterfaces())
-  })
-
-  ipcMain.handle('network:setColor', async (_, id: string, color: string) => {
-    networkManager.setInterfaceColor(id, color)
-    sendToWindow('network:updated', await networkManager.refreshInterfaces())
-  })
-
-  ipcMain.handle('download:probe', async (_, url: string) => {
-    return await probeUrl(url)
-  })
-
-  ipcMain.handle('dialog:selectDirectory', async () => {
-    if (!mainWindow) return null
-    const result = await dialog.showOpenDialog(mainWindow, {
-      properties: ['openDirectory', 'createDirectory']
-    })
-    if (result.canceled || result.filePaths.length === 0) return null
-    return result.filePaths[0]
-  })
-
-  ipcMain.handle('download:getDefaultDirectory', () => {
-    try {
-      return app.getPath('downloads')
-    } catch {
-      return process.env.USERPROFILE ? `${process.env.USERPROFILE}\\Downloads` : ''
-    }
-  })
-
-  ipcMain.handle(
-    'download:start',
-    async (_, url: string, destinationDir: string, customFilename?: string) => {
-      const probe = await probeUrl(url)
-      const filename = customFilename || probe.filename
-      const effectiveDir = destinationDir || app.getPath('downloads')
-      return await downloadManager.createDownload(
-        probe.url || url,
-        filename,
-        probe.totalBytes,
-        effectiveDir,
-        probe.supportsRange,
-        probe.etag,
-        probe.lastModified,
-        probe.isMediaPlatform,
-        probe.thumbnail,
-        url
+  // Chunks report many times a second; the window needs far fewer updates
+  let updatePending = false
+  downloads.setOnUpdate(() => {
+    if (updatePending) return
+    updatePending = true
+    setTimeout(() => {
+      updatePending = false
+      const tasks = downloads.getAllTasks()
+      updateShell(tasks)
+      sendToWindow(
+        'downloads',
+        tasks.map((t) => toView(t, settings.knownSlot))
       )
-    }
-  )
-
-  ipcMain.handle('download:pause', async (_, id: string) => {
-    await downloadManager.pauseDownload(id)
+    }, UI_UPDATE_MS)
   })
 
-  ipcMain.handle('download:resume', async (_, id: string) => {
-    await downloadManager.resumeDownload(id)
+  downloads.setOnFinished((task) => {
+    if (!settings.get().notifyWhenDone || mainWindow?.isFocused() || !Notification.isSupported()) return
+    const completed = task.status === 'completed'
+    const notification = new Notification({
+      title: completed ? 'Download finished' : 'Download failed',
+      body: completed ? task.filename : `${task.filename}\n${task.errorMessage}`
+    })
+    notification.on('click', () => {
+      if (completed) shell.showItemInFolder(task.destinationPath)
+      else focusWindow()
+    })
+    notification.show()
   })
 
-  ipcMain.handle('download:cancel', async (_, id: string) => {
-    await downloadManager.cancelDownload(id)
+  const api = createApi({
+    network,
+    downloads,
+    settings,
+    onSettingsChanged: applySettings,
+    onInterfacesChanged: sendInterfaces
+  })
+  for (const method of API_METHODS) {
+    ipcMain.handle(`api:${method}`, (_event, ...args) =>
+      (api[method] as (...a: unknown[]) => unknown)(...args)
+    )
+  }
+  if (!app.isPackaged) startApiServer(api)
+
+  applySettings()
+  nativeTheme.on('updated', () => {
+    mainWindow?.setTitleBarOverlay(titleBarOverlay())
+    mainWindow?.setBackgroundColor(windowColors().background)
+  })
+  app.on('second-instance', focusWindow)
+  app.on('window-all-closed', async () => {
+    await settings.save()
+    app.quit()
   })
 
-  ipcMain.handle('download:getAll', () => {
-    return downloadManager.getAllTasks()
-  })
-
-  ipcMain.handle('download:openLocation', async (_, filePath: string) => {
-    shell.showItemInFolder(filePath)
-  })
-
-  // Broadcast download updates to UI
-  downloadManager.setOnUpdate((tasks) => {
-    sendToWindow('download:updated', tasks)
-  })
-
-  // Broadcast interface speed updates every 2 seconds
-  setInterval(async () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      const ifaces = await networkManager.refreshInterfaces()
-      sendToWindow('network:updated', ifaces)
-    }
-  }, 2000)
-
-  if (!app.isPackaged) apiServer = startApiServer(networkManager, downloadManager, 5174)
-
-  void downloadManager.restore()
+  setInterval(() => {
+    if (mainWindow) void sendInterfaces()
+  }, 1000)
   createWindow()
-
-  app.on('activate', function () {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
-  })
-})
-
-  app.on('window-all-closed', () => {
-    networkManager.dispose()
-    if (apiServer) {
-      try {
-        apiServer.close()
-      } catch {}
-    }
-    if (process.platform !== 'darwin') {
-      app.quit()
-    }
-  })
+  // The adapters must be known before anything can continue downloading
+  void network.refreshInterfaces().then(() => downloads.restore(settings.get().resumeOnStart))
 }
+
+if (app.requestSingleInstanceLock()) void app.whenReady().then(main)
+else app.quit()

@@ -95,13 +95,13 @@ function handler(req, res) {
   res.end('missing')
 }
 
-const adapter = (ip, color = '#111111') => ({
-  id: `a_${ip}`, name: ip, description: ip, ip, kind: 'other', enabled: true, color,
-  currentSpeedBps: 0, totalBytesDownloaded: 0
+const adapter = (ip) => ({
+  id: `a_${ip}`, name: ip, description: ip, ip, kind: 'other', enabled: true, slot: 1,
+  limitBps: 0, currentSpeedBps: 0, monthBytes: 0
 })
 const network = (...ips) => {
   const list = ips.map((ip) => adapter(ip))
-  return { list, getActiveInterfaces: () => list.filter((i) => i.enabled), recordBytes() {} }
+  return { list, getActiveInterfaces: () => list.filter((i) => i.enabled), recordBytes: () => 0 }
 }
 
 let dirCounter = 0
@@ -110,12 +110,23 @@ const newStore = () => path.join(tmp, `store${storeCounter++}`)
 
 async function start(net, urlPath, { filename = 'file.bin', supportsRange = true, dir, sourceUrl, store = newStore() } = {}) {
   const dest = dir || path.join(tmp, `dest${dirCounter++}`)
-  const dm = new engine.DownloadManager(net, store)
-  const id = await dm.createDownload(
-    base + urlPath, filename, body.length, dest, supportsRange, null, null, false, undefined, sourceUrl
-  )
+  const dm = new engine.DownloadManager(net, { storageDir: store })
+  const id = await add(dm, urlPath, { filename, supportsRange, dest, sourceUrl })
   return { dm, id, task: () => dm.getTask(id), dest }
 }
+
+const add = (dm, urlPath, { filename = 'file.bin', supportsRange = true, dest, sourceUrl }) =>
+  dm.createDownload({
+    probe: { url: base + urlPath, totalBytes: body.length, supportsRange },
+    sourceUrl: sourceUrl ?? base + urlPath,
+    filename,
+    destinationDir: dest
+  })
+
+const settingsStore = (dir = newStore()) =>
+  new engine.SettingsStore(dir, {
+    downloadDir: tmp, maxActiveDownloads: 3, notifyWhenDone: true, resumeOnStart: false, theme: 'system'
+  })
 
 async function settle(task, timeoutMs = 40000) {
   const deadline = Date.now() + timeoutMs
@@ -144,7 +155,10 @@ before(async () => {
         export { DownloadManager } from './src/main/download/downloadManager'
         export { probeUrl } from './src/main/download/probe'
         export { isMediaPlatformUrl } from './src/main/download/mediaExtractor'
-        export { startApiServer } from './src/main/apiServer'`,
+        export { startApiServer } from './src/main/apiServer'
+        export { SettingsStore } from './src/main/settings'
+        export { NetworkManager } from './src/main/network/interfaces'
+        export { buildMap } from './src/main/download/view'`,
       resolveDir: root,
       loader: 'ts'
     },
@@ -267,13 +281,89 @@ test('download engine', { concurrency: true, timeout: 55000 }, async (t) => {
       await sleep(600)
       await first.dm.pauseDownload(first.id)
       await sleep(500)
-      const again = new engine.DownloadManager(network('127.0.0.1'), store)
+      const again = new engine.DownloadManager(network('127.0.0.1'), { storageDir: store })
       await again.restore?.()
       const restored = again.getTask(first.id)
       assert.ok(restored, 'download was forgotten')
       assert.equal(restored.status, 'paused')
       await again.resumeDownload(first.id)
       assertIntact(await settle(() => again.getTask(first.id)))
+    },
+    'runs only the allowed number of downloads and starts the next one': async () => {
+      let max = 1
+      const dm = new engine.DownloadManager(network('127.0.0.1'), { storageDir: newStore(), maxActive: () => max })
+      const dest = path.join(tmp, 'queue')
+      const ids = []
+      for (const n of [1, 2, 3]) ids.push(await add(dm, `/slow/queue${n}.bin`, { dest, filename: `${n}.bin` }))
+      const states = () => ids.map((id) => dm.getTask(id).status)
+      assert.deepEqual(states(), ['downloading', 'queued', 'queued'])
+      await dm.pauseDownload(ids[0])
+      assert.deepEqual(states(), ['paused', 'downloading', 'queued'])
+      await dm.pauseAll()
+      assert.deepEqual(states(), ['paused', 'paused', 'paused'])
+      max = 3
+      await dm.resumeAll()
+      assert.deepEqual(states(), ['downloading', 'downloading', 'downloading'])
+      for (const id of ids) assertIntact(await settle(() => dm.getTask(id)))
+      await dm.clearFinished()
+      assert.equal(dm.getAllTasks().length, 0)
+      assert.equal(fs.readdirSync(dest).length, 3, 'clearing the list must keep the files')
+    },
+    'continues interrupted downloads at startup when asked, but not paused ones': async () => {
+      const store = newStore()
+      fs.mkdirSync(store)
+      const dm = new engine.DownloadManager(network('127.0.0.1'), { storageDir: newStore() })
+      const task = (id, status) => ({
+        id, status, url: `${base}/ok/${id}.bin`, sourceUrl: `${base}/ok/${id}.bin`, filename: `${id}.bin`,
+        destinationPath: path.join(tmp, 'startup', `${id}.bin`), totalBytes: body.length, downloadedBytes: 0,
+        supportsRange: true, speedBps: 0, etaSeconds: null, createdAt: 1,
+        chunks: [{ index: 0, start: 0, end: body.length - 1, totalBytes: body.length, downloadedBytes: 0, status: 'pending' }]
+      })
+      fs.writeFileSync(path.join(store, 'downloads.json'), JSON.stringify([task('cut', 'downloading'), task('held', 'paused')]))
+      const again = new engine.DownloadManager(network('127.0.0.1'), { storageDir: store })
+      await again.restore(true)
+      assertIntact(await settle(() => again.getTask('cut')))
+      assert.equal(again.getTask('held').status, 'paused')
+      assert.equal(dm.getAllTasks().length, 0)
+    },
+    'keeps to the speed limit of an adapter': async () => {
+      const net = new engine.NetworkManager(settingsStore())
+      const iface = { ...adapter('127.0.0.1'), limitBps: 5 * MB }
+      net.interfaces = new Map([[iface.id, iface]])
+      const began = Date.now()
+      const { task } = await start(net, '/ok/limited.bin')
+      const done = await settle(task)
+      const seconds = (Date.now() - began) / 1000
+      assertIntact(done)
+      assert.ok(seconds > 3.2 && seconds < 8, `20 MB at 5 MB/s took ${seconds}s`)
+      assert.equal(done.adapterBytes['127.0.0.1'], body.length)
+    },
+    'remembers settings, colours and data use': async () => {
+      const dir = newStore()
+      const first = settingsStore(dir)
+      first.update({ maxActiveDownloads: 99, theme: 'dark', downloadDir: 'relative' })
+      assert.equal(first.slotFor('Wi-Fi', ['Wi-Fi']), 1)
+      assert.equal(first.slotFor('Phone', ['Wi-Fi', 'Phone']), 2)
+      first.addUsage('Phone', 500)
+      await first.save()
+      const second = settingsStore(dir)
+      assert.deepEqual(
+        [second.get().maxActiveDownloads, second.get().theme, second.get().downloadDir], [10, 'dark', tmp]
+      )
+      assert.equal(second.slotFor('Phone', ['Phone']), 2, 'colour changed when another adapter left')
+      assert.equal(second.monthUsage('Phone'), 500)
+    },
+    'chunk map shows partial chunks and who delivered them': async () => {
+      const chunk = (index, downloadedBytes, adapter) => ({
+        index, start: index * 800, end: index * 800 + 799, totalBytes: 800, downloadedBytes, status: 'pending', adapter
+      })
+      const map = engine.buildMap([chunk(0, 800, 'A'), chunk(1, 405, 'B')], 1600)
+      assert.equal(map.length, 160)
+      assert.deepEqual([map[0].fill, map[0].adapter], [1, 'A'])
+      assert.deepEqual([map[80].fill, map[80].adapter], [1, 'B'])
+      assert.equal(map[120].fill, 0.5)
+      assert.equal(map[121].fill, 0)
+      assert.equal(map[121].adapter, undefined)
     },
     'probe reads size and range support': async () => {
       const r = await engine.probeUrl(`${base}/ok/my%20file.zip`)
@@ -298,15 +388,14 @@ test('download engine', { concurrency: true, timeout: 55000 }, async (t) => {
         assert.equal(engine.isMediaPlatformUrl(u), true, u)
     },
     'local API refuses other websites': async () => {
-      const api = engine.startApiServer(
-        { refreshInterfaces: async () => [] }, { getAllTasks: () => [] }, 0
-      )
+      const api = engine.startApiServer({ getDownloads: async () => [] }, 0)
       await new Promise((r) => (api.listening ? r() : api.once('listening', r)))
       try {
         assert.equal(api.address().address, '127.0.0.1')
-        const u = `http://127.0.0.1:${api.address().port}/api/downloads`
-        assert.equal((await fetch(u, { headers: { Origin: 'https://evil.example' } })).status, 403)
-        assert.equal((await fetch(u, { headers: { Origin: 'http://localhost:5173' } })).status, 200)
+        const u = `http://127.0.0.1:${api.address().port}/api/getDownloads`
+        const post = (Origin) => fetch(u, { method: 'POST', body: '[]', headers: { Origin } })
+        assert.equal((await post('https://evil.example')).status, 403)
+        assert.equal((await post('http://localhost:5173')).status, 200)
       } finally {
         api.close()
       }

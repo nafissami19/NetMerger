@@ -11,7 +11,8 @@ export interface DownloadChunkOptions {
   /** Append to the part file instead of replacing it. */
   append: boolean
   signal: AbortSignal
-  onProgress: (bytesRead: number) => void
+  /** May return a number of ms to stop reading for, to keep to a speed limit */
+  onProgress: (bytesRead: number) => number | void
 }
 
 export class HttpStatusError extends Error {
@@ -151,9 +152,28 @@ export function downloadChunkToFile(options: DownloadChunkOptions): Promise<void
             if (settled) return
             resetStallWatchdog()
             received += chunk.length
-            onProgress(chunk.length)
+            const delay = onProgress(chunk.length) || 0
+            if (!writeStream.write(chunk)) {
+              hold()
+              writeStream.once('drain', release)
+            }
+            if (delay > 0) {
+              hold()
+              setTimeout(release, delay)
+            }
           })
-          res.pipe(writeStream)
+          res.on('end', () => writeStream.end())
+
+          // Reading continues once the disk has caught up and the speed limit allows it
+          let holds = 0
+          const hold = () => {
+            if (holds++ === 0) res.pause()
+          }
+          const release = () => {
+            if (--holds > 0 || settled) return
+            resetStallWatchdog()
+            res.resume()
+          }
         }
       )
       clientReq = req

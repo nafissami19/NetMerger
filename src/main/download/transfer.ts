@@ -38,7 +38,8 @@ interface Attempt {
 
 export interface TransferHooks {
   getInterfaces: () => NetworkInterfaceInfo[]
-  onBytes: (interfaceId: string, bytes: number) => void
+  /** May return a number of ms to stop reading for */
+  onBytes: (iface: NetworkInterfaceInfo, bytes: number) => number | void
   onChange: () => void
 }
 
@@ -166,7 +167,7 @@ export async function transferChunks(
             attempt.bytes += bytes
             chunk.downloadedBytes += bytes
             task.downloadedBytes += bytes
-            hooks.onBytes(lane.iface.id, bytes)
+            return hooks.onBytes(lane.iface, bytes)
           }
         })
         lane.rate = attempt.bytes / Math.max(0.05, (Date.now() - attempt.startedAt) / 1000)
@@ -178,7 +179,6 @@ export async function transferChunks(
       chunk.downloadedBytes = ranged ? await fileSize(part) : 0
       chunk.status = 'pending'
       chunk.assignedInterfaceId = undefined
-      chunk.assignedColor = undefined
       updateTotal(task)
 
       if (!attempt.abort.signal.aborted) {
@@ -199,7 +199,7 @@ export async function transferChunks(
   const launch = (chunk: ChunkInfo, lane: Lane) => {
     chunk.status = 'downloading'
     chunk.assignedInterfaceId = lane.iface.id
-    chunk.assignedColor = lane.iface.color
+    chunk.adapter = lane.iface.name
     const attempt: Attempt = {
       chunk,
       lane,

@@ -2,37 +2,140 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Custom scrollbar - adaptive light & dark */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Colour means one thing here: which connection carried the bytes. Everything else is neutral. */
+:root {
+  color-scheme: light;
+  --bg: #f1f2f3; /* keep in step with windowColors() in the main process */
+  --panel: #ffffff;
+  --hover: #f1f2f3;
+  --track: #e4e6e8;
+  --line: #e1e3e5;
+  --control: #8a8d91;
+  --ink: #191919;
+  --muted: #666666;
+  --on-ink: #ffffff;
+  --critical: #c22f30;
+  --good: #006c10;
+  --lane-0: #8a8d91;
+  --lane-1: #257de0;
+  --lane-2: #f47230;
+  --lane-3: #00b894;
+  --lane-4: #f2a600;
+  --lane-5: #ee7fac;
+  --lane-6: #008a17;
+  --lane-7: #6a4ce2;
+  --lane-8: #ec4647;
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0f0f10;
+    --panel: #191919;
+    --hover: #262627;
+    --track: #303032;
+    --line: #2b2b2d;
+    --control: #77777b;
+    --ink: #efefef;
+    --muted: #9c9c9c;
+    --on-ink: #191919;
+    --critical: #f07a7b;
+    --good: #53c556;
+    --lane-0: #77777b;
+    --lane-1: #338ced;
+    --lane-2: #e76624;
+    --lane-3: #00a888;
+    --lane-4: #d28e05;
+    --lane-5: #e24d8b;
+    --lane-6: #0aac23;
+    --lane-7: #9887ef;
+    --lane-8: #eb6263;
+  }
 }
 
-::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border-radius: 9999px;
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply overflow-hidden bg-bg font-sans text-[13px] leading-5 text-ink antialiased;
+    user-select: none;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0.45);
+  }
+  option {
+    background: var(--panel);
+    color: var(--ink);
+  }
 }
 
-.dark ::-webkit-scrollbar-thumb {
-  background: #1e293b;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
-}
-
-.dark ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+@layer components {
+  .btn {
+    @apply inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-3 font-medium transition-colors disabled:pointer-events-none disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply btn bg-ink text-on-ink hover:opacity-85;
+  }
+  .btn-plain {
+    @apply btn text-ink hover:bg-hover;
+  }
+  .btn-outline {
+    @apply btn border border-line bg-panel text-ink hover:bg-hover;
+  }
+  .icon-btn {
+    @apply inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink;
+  }
+  .field {
+    @apply h-8 w-full min-w-0 rounded-md border border-line bg-panel px-2.5 text-ink placeholder:text-muted focus:border-ink focus:outline-none;
+    user-select: text;
+  }
 }
 
 .drag-region {
   -webkit-app-region: drag;
 }
-
 .no-drag {
   -webkit-app-region: no-drag;
+}
+
+::-webkit-scrollbar {
+  width: 12px;
+}
+::-webkit-scrollbar-thumb {
+  border: 4px solid transparent;
+  border-radius: 9999px;
+  background: var(--control) content-box;
+}
+
+@keyframes flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+.strand-flow {
+  animation: flow 0.9s linear infinite;
+}
+@keyframes sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(400%);
+  }
+}
+.sweep {
+  animation: sweep 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .strand-flow,
+  .sweep {
+    animation: none;
+  }
 }

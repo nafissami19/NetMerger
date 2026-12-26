@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { networkInterfaces } from 'node:os'
 import { promisify } from 'node:util'
 import type { NetworkInterfaceInfo, NetworkInterfaceKind } from '../../shared/types'
+import type { SettingsStore } from '../settings'
 
 const execFileAsync = promisify(execFile)
 
@@ -12,122 +13,90 @@ interface WindowsAdapter {
   RouteMetric: number | null
 }
 
-const PRESET_COLORS = [
-  '#3b82f6', // Bright Blue
-  '#10b981', // Emerald Green
-  '#f59e0b', // Amber
-  '#8b5cf6', // Violet
-  '#ec4899', // Pink
-  '#06b6d4', // Cyan
-  '#f97316'  // Orange
-]
-
 export class NetworkManager {
   private interfaces: Map<string, NetworkInterfaceInfo> = new Map()
-  /** Adapters the user switched on or off by hand, by adapter name */
-  private userChoices: Map<string, boolean> = new Map()
   private routeMetrics: Map<string, number> = new Map()
-  private customColors: Map<string, string> = new Map()
-  private byteCounters: Map<string, { currentWindowBytes: number; totalBytes: number }> = new Map()
+  /** Bytes received in the current one-second window, by interface id */
+  private windowBytes: Map<string, number> = new Map()
+  /** When the bytes already received would have arrived at the limited speed, by adapter name */
+  private paidUntil: Map<string, number> = new Map()
   private speedTimer: NodeJS.Timeout | null = null
+  private ticks = 0
   private cachedWindowsAdapters: WindowsAdapter[] = []
   private lastAdaptersQueryTime = 0
   private adaptersQuery: Promise<void> | null = null
   private static readonly ADAPTER_CACHE_TTL_MS = 30000
   private static readonly ADAPTER_RETRY_MS = 5000
 
-  constructor() {
+  constructor(private readonly settings: SettingsStore) {
     this.startSpeedTracker()
   }
 
-  public recordBytes(interfaceId: string, bytes: number) {
-    let counter = this.byteCounters.get(interfaceId)
-    if (!counter) {
-      counter = { currentWindowBytes: 0, totalBytes: 0 }
-      this.byteCounters.set(interfaceId, counter)
-    }
-    counter.currentWindowBytes += bytes
-    counter.totalBytes += bytes
-
+  /** Counts received bytes. Returns how many ms to pause reading to respect the speed limit. */
+  public recordBytes(interfaceId: string, bytes: number): number {
+    this.windowBytes.set(interfaceId, (this.windowBytes.get(interfaceId) ?? 0) + bytes)
     const iface = this.interfaces.get(interfaceId)
-    if (iface) {
-      iface.totalBytesDownloaded = counter.totalBytes
-    }
+    if (!iface) return 0
+    this.settings.addUsage(iface.name, bytes)
+
+    if (!iface.limitBps) return 0
+    const now = Date.now()
+    const until = Math.max(now, this.paidUntil.get(iface.name) ?? 0) + (bytes / iface.limitBps) * 1000
+    this.paidUntil.set(iface.name, until)
+    return until - now
   }
 
   private startSpeedTracker() {
     this.speedTimer = setInterval(() => {
-      for (const [id, iface] of this.interfaces.entries()) {
-        const counter = this.byteCounters.get(id)
-        if (counter) {
-          iface.currentSpeedBps = counter.currentWindowBytes
-          counter.currentWindowBytes = 0
-        } else {
-          iface.currentSpeedBps = 0
-        }
+      for (const [id, iface] of this.interfaces) {
+        iface.currentSpeedBps = this.windowBytes.get(id) ?? 0
       }
+      this.windowBytes.clear()
+      // Monthly usage changes constantly while downloading; a write every 10 s is plenty
+      if (++this.ticks % 10 === 0) void this.settings.save()
     }, 1000)
     this.speedTimer.unref()
   }
 
   public async refreshInterfaces(): Promise<NetworkInterfaceInfo[]> {
     const windowsAdapters = await this.queryWindowsAdapters()
-    const rawInterfaces = networkInterfaces()
-    const seen = new Set<string>()
-
-    const results: NetworkInterfaceInfo[] = []
-    let colorIndex = 0
-
-    for (const [osName, infos] of Object.entries(rawInterfaces)) {
-      if (!infos) continue
-
-      for (const info of infos) {
+    const found: { name: string; address: string }[] = []
+    for (const [name, infos] of Object.entries(networkInterfaces())) {
+      for (const info of infos ?? []) {
         // Skip internal/loopback and non-IPv4 addresses for standard direct socket binding
-        if (info.internal || info.family !== 'IPv4') continue
-
-        const winAdapter = windowsAdapters.find(
-          (a) => a.Name.toLowerCase() === osName.toLowerCase()
-        )
-
-        const description = winAdapter?.InterfaceDescription || osName
-        const kind = this.classifyKind(osName, description)
-        const id = `${osName}_${info.address}`
-
-        // Adapters without an internet route (VPN meshes, virtual switches) start switched off
-        const metric = winAdapter?.RouteMetric
-        const hasInternetRoute = winAdapter ? metric !== null : undefined
-        const isEnabled = this.userChoices.get(osName) ?? hasInternetRoute !== false
-        this.routeMetrics.set(id, metric ?? Number.MAX_SAFE_INTEGER)
-        const assignedColor =
-          this.customColors.get(id) || PRESET_COLORS[colorIndex % PRESET_COLORS.length]
-        colorIndex++
-
-        const counter = this.byteCounters.get(id) || { currentWindowBytes: 0, totalBytes: 0 }
-
-        const ifaceInfo: NetworkInterfaceInfo = {
-          id,
-          name: osName,
-          description,
-          ip: info.address,
-          kind,
-          hasInternetRoute,
-          enabled: isEnabled,
-          color: assignedColor,
-          currentSpeedBps: this.interfaces.get(id)?.currentSpeedBps || 0,
-          totalBytesDownloaded: counter.totalBytes
-        }
-
-        this.interfaces.set(id, ifaceInfo)
-        results.push(ifaceInfo)
-        seen.add(id)
+        if (!info.internal && info.family === 'IPv4') found.push({ name, address: info.address })
       }
     }
+    const present = found.map((f) => f.name)
 
-    // Forget adapters that were unplugged or got a new address
-    for (const id of this.interfaces.keys()) {
-      if (!seen.has(id)) this.interfaces.delete(id)
-    }
+    const results = found.map(({ name, address }): NetworkInterfaceInfo => {
+      const id = `${name}_${address}`
+      const adapter = windowsAdapters.find((a) => a.Name.toLowerCase() === name.toLowerCase())
+      const description = adapter?.InterfaceDescription || name
+      const prefs = this.settings.adapter(name)
+      const hasInternetRoute = adapter ? adapter.RouteMetric !== null : undefined
+      // Adapters without an internet route (VPN meshes, virtual switches) start switched off
+      const enabled = prefs.enabled ?? hasInternetRoute !== false
+      this.routeMetrics.set(id, adapter?.RouteMetric ?? Number.MAX_SAFE_INTEGER)
 
+      return {
+        id,
+        name,
+        description,
+        ip: address,
+        kind: this.classifyKind(name, description),
+        hasInternetRoute,
+        enabled,
+        // Until Windows has described an adapter, it may still turn out to be unusable
+        slot: prefs.slot ?? (enabled && adapter ? this.settings.slotFor(name, present) : 0),
+        limitBps: prefs.limitBps ?? 0,
+        currentSpeedBps: this.interfaces.get(id)?.currentSpeedBps ?? 0,
+        monthBytes: this.settings.monthUsage(name)
+      }
+    })
+
+    // Also forgets adapters that were unplugged or got a new address
+    this.interfaces = new Map(results.map((i) => [i.id, i]))
     return results
   }
 
@@ -139,20 +108,20 @@ export class NetworkManager {
       .sort((a, b) => metric(a) - metric(b))
   }
 
-  public toggleInterface(id: string, enabled: boolean): void {
+  public setEnabled(id: string, enabled: boolean): void {
     const iface = this.interfaces.get(id)
-    if (iface) {
-      iface.enabled = enabled
-      this.userChoices.set(iface.name, enabled)
-    }
+    if (!iface) return
+    iface.enabled = enabled
+    this.settings.updateAdapter(iface.name, { enabled })
   }
 
-  public setInterfaceColor(id: string, color: string): void {
-    this.customColors.set(id, color)
+  public setLimit(id: string, limitBps: number): void {
     const iface = this.interfaces.get(id)
-    if (iface) {
-      iface.color = color
-    }
+    if (!iface || !Number.isFinite(limitBps)) return
+    // Below ~50 KB/s servers start dropping the connection as idle
+    iface.limitBps = limitBps > 0 ? Math.max(50 * 1024, Math.round(limitBps)) : 0
+    this.paidUntil.delete(iface.name)
+    this.settings.updateAdapter(iface.name, { limitBps: iface.limitBps })
   }
 
   private classifyKind(name: string, description: string): NetworkInterfaceKind {

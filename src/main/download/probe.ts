@@ -126,10 +126,7 @@ async function probeDirect(targetUrl: string): Promise<ProbeResult> {
       etag: headers.etag || null,
       lastModified: headers['last-modified'] || null,
       contentType,
-      isWebPage,
-      webPageMessage: isWebPage
-        ? 'This link opens a web page, not a file. Downloading it saves only the page itself.'
-        : undefined
+      isWebPage
     }
   }
 

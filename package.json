@@ -1,6 +1,6 @@
 {
   "name": "netmerger",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Multi-Connection Parallel Download Manager",
   "main": "./out/main/index.js",
@@ -16,23 +16,18 @@
     "test": "node --test tests/engine.test.mjs",
     "postinstall": "install-electron"
   },
-  "dependencies": {
-    "clsx": "^2.1.1",
-    "ffmpeg-static": "^5.3.0",
-    "lucide-react": "^1.16.0",
-    "tailwind-merge": "^3.5.0",
-    "yt-dlp-wrap": "^2.3.12"
-  },
   "devDependencies": {
-    "@types/node": "^22.13.0",
+    "@types/node": "^24.9.0",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
     "electron": "^45.8.2",
-    "electron-builder": "^25.1.8",
-    "electron-vite": "^3.0.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^5.0.0",
     "esbuild": "^0.25.12",
+    "ffmpeg-static": "^5.3.0",
+    "lucide-react": "^1.16.0",
     "postcss": "^8.5.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

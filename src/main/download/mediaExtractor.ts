@@ -2,18 +2,53 @@ import { spawn, spawnSync, execFile } from 'node:child_process'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import fs from 'node:fs'
+import { promisify } from 'node:util'
 import { app } from 'electron'
-import type { ProbeResult } from '../../shared/types'
+import type { MediaQuality, ProbeResult } from '../../shared/types'
 import { sanitizeFilename } from './filenames'
 
-// Path to bundled yt-dlp binary
-export function getYtDlpPath(): string {
+/**
+ * An updated copy of yt-dlp. The app version is part of the name, so a new app release goes back
+ * to the engine it ships with instead of an old download.
+ */
+const updatedYtDlpPath = () => path.join(app.getPath('userData'), 'bin', `yt-dlp-${app.getVersion()}.exe`)
+
+function bundledYtDlpPath(): string {
   if (app.isPackaged) return path.join(process.resourcesPath, 'bin', 'yt-dlp.exe')
   const candidates = [
     path.resolve('bin', 'yt-dlp.exe'),
     path.join(import.meta.dirname, '..', '..', 'bin', 'yt-dlp.exe')
   ]
   return candidates.find((c) => fs.existsSync(c)) || candidates[0]
+}
+
+export function getYtDlpPath(): string {
+  const updated = updatedYtDlpPath()
+  return fs.existsSync(updated) ? updated : bundledYtDlpPath()
+}
+
+export async function getYtDlpVersion(): Promise<string> {
+  const { stdout } = await execFileAsync(getYtDlpPath(), ['--version'], { windowsHide: true, timeout: 20000 })
+  return stdout.trim()
+}
+
+/** Video sites change often, and only a current yt-dlp keeps up. Returns the version now in use. */
+export async function updateYtDlp(): Promise<string> {
+  const target = updatedYtDlpPath()
+  const working = target.replace(/\.exe$/, '.new.exe')
+  await fs.promises.mkdir(path.dirname(target), { recursive: true })
+  // The installed file may be read-only and in use, so a copy updates itself (and checks its hash)
+  await fs.promises.copyFile(getYtDlpPath(), working)
+  try {
+    await execFileAsync(working, ['--update-to', 'stable'], { windowsHide: true, timeout: 180000 })
+    // It must run before it may replace the engine that works today
+    await execFileAsync(working, ['--version'], { windowsHide: true, timeout: 20000 })
+    await fs.promises.rename(working, target)
+  } catch (err: any) {
+    await fs.promises.rm(working, { force: true }).catch(() => {})
+    throw new Error(describeError(err.stderr || '', 'The video engine could not be updated'))
+  }
+  return getYtDlpVersion()
 }
 
 // Path to bundled ffmpeg binary
@@ -25,6 +60,8 @@ export function getFfmpegPath(): string {
   } catch {}
   return ''
 }
+
+const execFileAsync = promisify(execFile)
 
 const MEDIA_HOSTS = [
   'youtube.com',
@@ -60,6 +97,15 @@ const COMMON_ARGS = [
   '--js-runtimes',
   `node:${process.execPath}`
 ]
+// Highest resolution first. At equal quality prefer H.264 + AAC, which every Windows player opens.
+const sortFor = (resolution: string) => ['-S', `${resolution},fps,vcodec:h264,acodec:aac`]
+const QUALITY_ARGS: Record<MediaQuality, string[]> = {
+  best: sortFor('res'),
+  '1080': sortFor('res:1080'),
+  '720': sortFor('res:720'),
+  audio: ['-f', 'ba/b', '-x', '--audio-format', 'mp3', '--audio-quality', '0']
+}
+
 const childEnv = () => ({ ...process.env, ELECTRON_RUN_AS_NODE: '1' })
 
 /** Picks the useful part of yt-dlp's stderr. */
@@ -72,7 +118,7 @@ export function extractMediaInfo(url: string): Promise<ProbeResult> {
   return new Promise((resolve, reject) => {
     execFile(
       getYtDlpPath(),
-      [...COMMON_ARGS, '--dump-json', '--', url],
+      [...COMMON_ARGS, ...QUALITY_ARGS.best, '--dump-json', '--', url],
       { maxBuffer: 64 * 1024 * 1024, timeout: 45000, windowsHide: true, env: childEnv() },
       (err, stdout, stderr) => {
         if (err) {
@@ -120,7 +166,7 @@ export function downloadMedia(
   destinationPath: string,
   onProgress: (prog: MediaDownloadProgress) => void,
   signal: AbortSignal,
-  sourceAddress?: string
+  options: { quality?: MediaQuality; sourceAddress?: string; limitBps?: number } = {}
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Error('Aborted'))
@@ -130,7 +176,9 @@ export function downloadMedia(
     const args = [
       ...COMMON_ARGS,
       ...(ffmpeg ? ['--ffmpeg-location', ffmpeg] : []),
-      ...(sourceAddress ? ['--source-address', sourceAddress] : []),
+      ...QUALITY_ARGS[options.quality ?? 'best'],
+      ...(options.sourceAddress ? ['--source-address', options.sourceAddress] : []),
+      ...(options.limitBps ? ['--limit-rate', String(options.limitBps)] : []),
       '--playlist-items',
       '1',
       '--merge-output-format',

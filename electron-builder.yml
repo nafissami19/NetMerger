@@ -5,11 +5,9 @@ directories:
   output: dist
   buildResources: build
 
+# Everything the app needs is bundled into out/
 files:
   - out/**/*
-  - node_modules/**/*
-  # Shipped once, through extraResources below
-  - '!node_modules/ffmpeg-static/**/*'
   - package.json
 
 extraResources:
@@ -18,8 +16,12 @@ extraResources:
   - from: node_modules/ffmpeg-static/ffmpeg.exe
     to: bin/ffmpeg.exe
 
+# English is the only language of the interface
+electronLanguages:
+  - en-US
+
 win:
-  signAndEditExecutable: false
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:
